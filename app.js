@@ -1,239 +1,939 @@
-/* Шторка настроек OmWork.
-   Форма шлёт настройки боту через Telegram.WebApp.sendData
-   (нативная MainButton «Сохранить»); бот валидирует и пишет их в базу. */
 'use strict';
 
-const BG = '#0a0a0d';
-const ACCENT = '#ff4a2b';
-const ICONS = { omsk: '🏙️', remote: '🏠', all: '🌍' };
+const API_BASE = 'https://omwork-moralcode.msk1.amvera.tech';
+const REQUEST_TIMEOUT_MS = 15000;
+const STATES = ['loading', 'error', 'feed', 'profile', 'analytics', 'no-bot'];
+const BOT_LINK = 'https://t.me/omwork_bot';
+const PREMIUM_PRICE = 'Купить за 100 ₽';
+const PAYMENT_SOON = 'Оплата скоро появится';
+const TOAST_MS = 2200;
+const salaryLabel = (value) => `от ${value / 1000} тыс`;
+const EMPTY_DESCRIPTION = 'Описание скрыто работодателем. Нажмите, чтобы открыть на hh.ru';
+const FAVORITE_ERROR = 'Не удалось сохранить. Попробуй ещё раз.';
+const NETWORK_ERROR = 'Ошибка соединения с сервером. Попробуйте позже.';
+const SERVER_ERROR = 'Сервер ответил с ошибкой. Попробуйте позже.';
+const NO_INIT_DATA = 'Откройте это приложение через нашего бота @omwork_bot.';
+const SUMMARY_LABEL = '✨ ИИ-сводка';
+const SUMMARY_PREFIX = 'Что нужно знать: ';
 
-let meta = null;
+const $ = (id) => document.getElementById(id);
 
-const state = {
-  location: 'omsk',
-  spheres: new Set(),
-  stopGroups: new Set(),
-  minSalary: 40000
-};
+let initData = '';
+let options = null;
+let requestSeq = 0;
+let tab = 'feed';
+let premium = false;
+let toastTimer = 0;
+let profile = null;
+let onboardingOptions = null;
+let onboardingShown = false;
+const filters = { spheres: new Set(), remote: null, minSalary: null };
+
+class ApiError extends Error {
+  constructor(status) {
+    super('HTTP ' + status);
+    this.status = status;
+  }
+}
+
+class NetworkError extends Error {
+  constructor() {
+    super('network');
+  }
+}
 
 function webApp() {
-  const tg = window.Telegram && window.Telegram.WebApp;
-  return tg && tg.initDataUnsafe ? tg : null;
+  return window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
 }
 
-function applyChrome(app) {
-  if (!app) return;
-  if (typeof app.setHeaderColor === 'function') app.setHeaderColor(BG);
-  if (typeof app.setBackgroundColor === 'function') app.setBackgroundColor(BG);
-}
-
-function money(value) {
-  return Number(value).toLocaleString('ru-RU') + ' ₽';
-}
-
-function showNotice(text) {
-  const box = document.getElementById('notice');
-  box.textContent = text;
-  box.hidden = false;
-}
-
-function toggleIn(set, key) {
-  set.has(key) ? set.delete(key) : set.add(key);
-}
-
-function element(tag, className, text) {
-  const el = document.createElement(tag);
-  el.className = className;
-  if (text !== undefined) el.textContent = text;
-  return el;
-}
-
-/* Подписи приходят с сервера, поэтому узлы строим вручную, а не innerHTML. */
-function button(base, checked, onClick) {
-  const el = element('button', [base, checked ? base + '--checked' : ''].filter(Boolean).join(' '));
-  el.type = 'button';
-  el.setAttribute('aria-pressed', String(checked));
-  el.addEventListener('click', onClick);
-  return el;
-}
-
-function option(item, checked, onPick) {
-  const el = button('option', checked, () => onPick(item.key));
-  el.append(
-    element('span', 'option__icon', ICONS[item.key] || '•'),
-    element('span', 'option__label', item.label),
-    element('span', 'option__mark')
-  );
-  return el;
-}
-
-function tile(item, checked, onToggle) {
-  const el = button('tile', checked, onToggle);
-  el.textContent = item.label;
-  return el;
-}
-
-function chip(text, checked, onToggle, kind) {
-  const base = kind || 'chip';
-  const el = button(base, checked, onToggle);
-  el.textContent = text;
-  return el;
-}
-
-function renderLocations() {
-  const box = document.getElementById('locations');
-  box.replaceChildren(
-    ...meta.locations.map((item) =>
-      option(item, state.location === item.key, (key) => {
-        state.location = key;
-        render();
-      })
-    )
-  );
-}
-
-function renderSpheres() {
-  const box = document.getElementById('spheres');
-  box.replaceChildren(
-    ...meta.spheres.map((item) =>
-      tile(item, state.spheres.has(item.key), () => {
-        toggleIn(state.spheres, item.key);
-        render();
-      })
-    )
-  );
-}
-
-function renderStopGroups() {
-  const box = document.getElementById('stopGroups');
-  box.replaceChildren(
-    ...meta.stop_groups.map((item) =>
-      chip(item.label, state.stopGroups.has(item.key), () => {
-        toggleIn(state.stopGroups, item.key);
-        render();
-      })
-    )
-  );
-}
-
-function updateGauge() {
-  const { min, max } = meta.salary;
-  const percent = ((state.minSalary - min) / (max - min)) * 100;
-  document.getElementById('gauge').style.setProperty('--p', percent.toFixed(1));
-  document.getElementById('salaryValue').textContent = money(state.minSalary);
-}
-
-function renderSalary() {
-  const slider = document.getElementById('salary');
-  slider.min = String(meta.salary.min);
-  slider.max = String(meta.salary.max);
-  slider.step = String(meta.salary.step);
-  slider.value = String(state.minSalary);
-  updateGauge();
-
-  const presets = document.getElementById('salaryPresets');
-  presets.replaceChildren(
-    ...meta.salary.choices.map((value) =>
-      chip(money(value), value === state.minSalary, () => {
-        state.minSalary = value;
-        render();
-      }, 'preset')
-    )
-  );
-}
-
-function renderStats() {
-  const location = meta.locations.find((item) => item.key === state.location);
-  document.getElementById('statLocation').textContent = location ? location.label : '—';
-  document.getElementById('statSpheres').textContent = state.spheres.size
-    ? String(state.spheres.size)
-    : 'Все';
-  document.getElementById('statSalary').textContent = money(state.minSalary);
-  document.getElementById('statExclude').textContent = String(state.stopGroups.size);
-}
-
-function render() {
-  if (!meta) return;
-  renderLocations();
-  renderSpheres();
-  renderSalary();
-  renderStopGroups();
-  renderStats();
-}
-
-function greeting(app) {
-  const user = app && app.initDataUnsafe && app.initDataUnsafe.user;
-  const name = user && user.first_name;
-  const avatar = document.getElementById('avatar');
-  avatar.textContent = name ? name.charAt(0).toUpperCase() : 'O';
-  return name ? 'Привет, ' + name + '!' : 'Настройки выдачи';
-}
-
-async function loadMeta() {
-  const response = await fetch('meta.json', { cache: 'no-store' });
-  if (!response.ok) throw new Error('HTTP ' + response.status);
-  return response.json();
-}
-
-function payload() {
-  return JSON.stringify({
-    v: 1,
-    location: state.location,
-    spheres: Array.from(state.spheres),
-    stop_groups: Array.from(state.stopGroups),
-    min_salary: state.minSalary
-  });
-}
-
-/* Сохраняет нативная MainButton Telegram: её видно даже когда страница
-   прокручена. Вне Telegram кнопки нет. */
-function setupSaveButton(app) {
-  if (!app || !app.MainButton) return;
-  if (typeof app.MainButton.setParams === 'function') {
-    app.MainButton.setParams({ color: ACCENT, text_color: '#ffffff' });
-  }
-  app.MainButton.setText('Сохранить');
-  app.MainButton.show();
-  app.MainButton.onClick(() => {
-    app.sendData(payload());
-    app.MainButton.hide();
-    showNotice('Отправлено боту: подтверждение и свежая подборка придут в чат.');
-  });
-}
-
-async function boot() {
+function haptic() {
   const app = webApp();
-  applyChrome(app);
+  if (app && app.HapticFeedback) app.HapticFeedback.impactOccurred('light');
+}
+
+function showState(name) {
+  STATES.forEach((state) => {
+    $('state-' + state).hidden = state !== name;
+  });
+}
+
+function openBot() {
+  const app = webApp();
+  if (app && typeof app.openTelegramLink === 'function') app.openTelegramLink(BOT_LINK);
+  else window.open(BOT_LINK, '_blank', 'noopener');
+}
+
+function showError(message) {
+  $('error-text').textContent = message;
+  showState('error');
+}
+
+function errorText(error) {
+  if (error instanceof ApiError && error.status === 401) {
+    return 'Сессия устарела. Закрой шторку и открой её заново из чата.';
+  }
+  if (error instanceof ApiError) return SERVER_ERROR;
+  return NETWORK_ERROR;
+}
+
+async function call(path, body, method) {
+  const options = {
+    method: method || (body ? 'POST' : 'GET'),
+    headers: { Authorization: 'tma ' + initData },
+    cache: 'no-store',
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+  };
+  if (body) {
+    options.headers['Content-Type'] = 'application/json';
+    options.body = JSON.stringify(body);
+  }
+  let response;
+  try {
+    response = await fetch(API_BASE + path, options);
+  } catch (error) {
+    throw new NetworkError();
+  }
+  if (!response.ok) throw new ApiError(response.status);
+  try {
+    return await response.json();
+  } catch (error) {
+    throw new ApiError(response.status);
+  }
+}
+
+function plural(n, one, few, many) {
+  const tail = n % 10;
+  const head = n % 100;
+  if (tail === 1 && head !== 11) return one;
+  if (tail >= 2 && tail <= 4 && (head < 12 || head > 14)) return few;
+  return many;
+}
+
+function formatSalary(salary) {
+  const known = (value) => typeof value === 'number' && value > 0;
+  const fmt = (value) => value.toLocaleString('ru-RU');
+  const currency = !salary.currency || salary.currency === 'RUB' ? '₽' : salary.currency;
+  if (known(salary.from) && known(salary.to)) return `от ${fmt(salary.from)} до ${fmt(salary.to)} ${currency}`;
+  if (known(salary.from)) return `от ${fmt(salary.from)} ${currency}`;
+  if (known(salary.to)) return `до ${fmt(salary.to)} ${currency}`;
+  return null;
+}
+
+function localIsoDay(date) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+function formatDate(iso) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || '');
+  if (!match) return '';
+  const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  if (Number.isNaN(date.getTime())) return '';
+  if (match[0] === localIsoDay(new Date())) return 'Сегодня';
+  return date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
+}
+
+function plainText(raw) {
+  if (!raw) return '';
+  const doc = new DOMParser().parseFromString(raw, 'text/html');
+  return doc.body.textContent.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function isHttps(url) {
+  try {
+    return new URL(url).protocol === 'https:';
+  } catch (error) {
+    return false;
+  }
+}
+
+function setFavoriteUi(button, on) {
+  button.classList.toggle('is-on', on);
+  button.setAttribute('aria-pressed', String(on));
+  button.setAttribute('aria-label', on ? 'Убрать из избранного' : 'В избранное');
+}
+
+async function toggleFavorite(item, card, button) {
+  const next = !item.is_favorite;
+  item.is_favorite = next;
+  setFavoriteUi(button, next);
+  const path = '/api/favorites/' + encodeURIComponent(item.key);
+  try {
+    await call(path, null, next ? 'POST' : 'DELETE');
+  } catch (error) {
+    item.is_favorite = !next;
+    setFavoriteUi(button, !next);
+    $('count').textContent = FAVORITE_ERROR;
+    return;
+  }
+  haptic();
+  if (!next && tab === 'favorites') {
+    card.remove();
+    syncListState();
+  }
+}
+
+function buildCard(template, item) {
+  const card = template.content.firstElementChild.cloneNode(true);
+  const field = (name) => card.querySelector(`[data-field="${name}"]`);
+
+  field('company').textContent = item.company || 'Работодатель не указан';
+  field('title').textContent = item.title;
+  field('remote').hidden = !item.is_remote;
+
+  const salary = field('salary');
+  const salaryText = formatSalary(item.salary || {});
+  salary.textContent = salaryText || 'Зарплата не указана';
+  if (!salaryText) {
+    salary.classList.remove('text-emerald-600', 'dark:text-emerald-400');
+    salary.classList.add('text-slate-400', 'dark:text-zinc-500');
+  }
+
+  field('meta').textContent = [item.city, formatDate(item.published_at)].filter(Boolean).join(' · ');
+  const description = plainText(item.description);
+  field('description').textContent = description || EMPTY_DESCRIPTION;
+  field('description').classList.toggle('italic', !description);
+
+  const link = field('link');
+  const linkTop = field('link-top');
+  if (isHttps(item.url)) {
+    [link, linkTop].forEach((anchor) => {
+      anchor.href = item.url;
+      anchor.addEventListener('click', (event) => {
+        const app = webApp();
+        if (app && typeof app.openLink === 'function') {
+          event.preventDefault();
+          app.openLink(item.url);
+        }
+      });
+    });
+    linkTop.hidden = !description;
+    link.hidden = !description;
+  } else {
+    link.hidden = true;
+    linkTop.hidden = true;
+  }
+
+  const toggle = card.querySelector('[data-toggle]');
+  const body = card.querySelector('[data-collapse]');
+  const chevron = card.querySelector('[data-chevron]');
+  toggle.addEventListener('click', () => {
+    const open = !body.classList.contains('is-open');
+    body.classList.toggle('is-open', open);
+    body.inert = !open;
+    toggle.setAttribute('aria-expanded', String(open));
+    chevron.classList.toggle('rotate-180', open);
+    if (open) haptic();
+  });
+
+  const favorite = card.querySelector('[data-favorite]');
+  setFavoriteUi(favorite, Boolean(item.is_favorite));
+  favorite.addEventListener('click', () => toggleFavorite(item, card, favorite));
+
+  card.querySelectorAll('[data-lock]').forEach((icon) => {
+    icon.hidden = premium;
+  });
+  card.querySelector('[data-letter]').addEventListener('click', () => onLetterClick(item));
+  const summaryButton = card.querySelector('[data-summary]');
+  summaryButton.hidden = !description;
+  summaryButton.addEventListener('click', () => onSummaryClick(item, card));
+
+  return card;
+}
+
+function syncListState() {
+  const count = $('feed-list').children.length;
+  $('feed-empty').hidden = count > 0;
+  $('count').textContent = count
+    ? `${count} ${plural(count, 'вакансия', 'вакансии', 'вакансий')}`
+    : '';
+}
+
+function renderList(items, favoritesTab) {
+  const template = $('card-template');
+  $('feed-list').replaceChildren(...items.map((item) => buildCard(template, item)));
+  $('feed-empty-title').textContent = favoritesTab ? 'В избранном пока пусто' : 'Ничего не нашлось';
+  $('feed-empty-text').textContent = favoritesTab
+    ? 'Нажми сердечко на вакансии в ленте, и она появится здесь.'
+    : 'Сними часть фильтров или поменяй настройки в боте.';
+  $('reset-filters').hidden = favoritesTab;
+  syncListState();
+  showState('feed');
+}
+
+function hasActiveFilters() {
+  return filters.spheres.size > 0 || filters.remote !== null || filters.minSalary !== null;
+}
+
+function feedPath() {
+  const params = new URLSearchParams();
+  if (filters.spheres.size) params.set('sphere', [...filters.spheres].join(','));
+  if (filters.remote !== null) params.set('remote', String(filters.remote));
+  if (filters.minSalary !== null) params.set('min_salary', String(filters.minSalary));
+  const query = params.toString();
+  return '/api/vacancies' + (query ? '?' + query : '');
+}
+
+function makeChip(key, label, onClick, extraClass) {
+  const chip = document.createElement('button');
+  chip.type = 'button';
+  chip.dataset.chip = key;
+  chip.className = 'chip' + (extraClass ? ' ' + extraClass : '');
+  chip.textContent = label;
+  chip.addEventListener('click', () => {
+    haptic();
+    onClick();
+    syncFilterBar();
+    loadList();
+  });
+  return chip;
+}
+
+function divider() {
+  const line = document.createElement('span');
+  line.className = 'chip-divider';
+  line.setAttribute('aria-hidden', 'true');
+  return line;
+}
+
+function toggleRemote(value) {
+  filters.remote = filters.remote === value ? null : value;
+}
+
+function buildFilterBar() {
+  const items = [
+    makeChip('remote:true', 'Удалёнка', () => toggleRemote(true)),
+    makeChip('remote:false', 'Офис', () => toggleRemote(false)),
+    divider()
+  ];
+  (options.salary_choices || []).forEach((value) => {
+    items.push(makeChip('salary:' + value, salaryLabel(value), () => {
+      filters.minSalary = filters.minSalary === value ? null : value;
+    }));
+  });
+  items.push(divider());
+  (options.spheres || []).forEach((sphere) => {
+    items.push(makeChip('sphere:' + sphere.key, sphere.label, () => {
+      if (!filters.spheres.delete(sphere.key)) filters.spheres.add(sphere.key);
+    }));
+  });
+  items.push(makeChip('reset', 'Сбросить', resetFilters, 'chip-reset'));
+
+  $('filters').replaceChildren(...items);
+  syncFilterBar();
+}
+
+function syncFilterBar() {
+  const active = new Set();
+  if (filters.remote !== null) active.add('remote:' + filters.remote);
+  if (filters.minSalary !== null) active.add('salary:' + filters.minSalary);
+  filters.spheres.forEach((key) => active.add('sphere:' + key));
+  $('filters').querySelectorAll('[data-chip]').forEach((chip) => {
+    if (chip.dataset.chip === 'reset') {
+      chip.hidden = !hasActiveFilters();
+      return;
+    }
+    const on = active.has(chip.dataset.chip);
+    chip.classList.toggle('is-active', on);
+    chip.setAttribute('aria-pressed', String(on));
+  });
+}
+
+function syncTabs() {
+  document.querySelectorAll('[data-tab]').forEach((button) => {
+    const on = button.dataset.tab === tab;
+    button.classList.toggle('is-active', on);
+    button.setAttribute('aria-selected', String(on));
+  });
+  $('tabs').hidden = !options;
+  $('filters').hidden = !options || tab !== 'feed';
+}
+
+function renderPremium(isPremium) {
+  premium = Boolean(isPremium);
+  $('premium-title').textContent = premium ? 'Premium активен' : 'Premium';
+  $('premium-text').textContent = premium
+    ? 'Ты видишь новые вакансии первым, как и положено.'
+    : 'Новые вакансии видишь первым: на 2 часа раньше остальных.';
+  $('premium-buy').hidden = premium;
+  $('premium-active').hidden = !premium;
+  $('premium-buy').textContent = PREMIUM_PRICE;
+  $('premium-banner').hidden = premium;
+  document.querySelectorAll('[data-lock]').forEach((icon) => {
+    icon.hidden = premium;
+  });
+}
+
+function showProfile() {
+  renderPremium(premium);
+  renderSettingsSummary();
+  showState('profile');
+  loadReferrals();
+  syncThemeSwitch();
+}
+
+function syncThemeSwitch() {
+  const mode = readThemeMode() || 'system';
+  document.querySelectorAll('.theme-option').forEach((button) => {
+    const on = button.dataset.theme === mode;
+    button.classList.toggle('is-active', on);
+    button.setAttribute('aria-checked', String(on));
+  });
+}
+
+function onSystemThemeChange() {
+  if ((readThemeMode() || 'system') !== 'system') return;
+  applyScheme();
+  if (salaryChart) renderSalaryChart();
+}
+
+function setTheme(mode) {
+  try {
+    localStorage.setItem(THEME_KEY, mode);
+  } catch (error) {
+    showToast('Тему не удалось сохранить: хранилище недоступно.');
+  }
+  haptic();
+  applyScheme();
+  syncThemeSwitch();
+  if (salaryChart) renderSalaryChart();
+}
+
+let referralLink = null;
+
+function renderReferrals(data) {
+  referralLink = data.link || null;
+  const days = data.reward_days;
+  $('referral-text').textContent = `За каждого друга, который пройдёт настройку, — +${days} дней Premium.`;
+  $('referral-stats').textContent = `Вы пригласили: ${data.invited} друзей. Premium активен до: ${data.premium_until || 'не активен'}`;
+  $('referral-stats').hidden = false;
+  $('referral-share').hidden = !referralLink;
+  $('referral-error').hidden = true;
+}
+
+async function loadReferrals() {
+  try {
+    renderReferrals(await call('/api/referrals'));
+  } catch (error) {
+    $('referral-error').textContent = errorText(error);
+    $('referral-error').hidden = false;
+  }
+}
+
+function shareReferral() {
+  if (!referralLink) return;
+  haptic();
+  const text = 'Ищу работу без опыта в Омске — здесь собирают вакансии. Заходи:';
+  const share = `https://t.me/share/url?url=${encodeURIComponent(referralLink)}&text=${encodeURIComponent(text)}`;
+  const app = webApp();
+  if (app && typeof app.openTelegramLink === 'function') app.openTelegramLink(share);
+  else window.open(share, '_blank', 'noopener');
+}
+
+function showToast(text) {
+  const toast = $('toast');
+  toast.textContent = text;
+  toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toast.hidden = true;
+  }, TOAST_MS);
+}
+
+function openPremiumModal() {
+  haptic();
+  $('premium-modal').hidden = false;
+  $('modal-go-profile').focus();
+}
+
+function closePremiumModal() {
+  $('premium-modal').hidden = true;
+}
+
+let salaryChart = null;
+let salaryData = null;
+
+function chartPalette() {
+  const dark = document.documentElement.classList.contains('dark');
+  return {
+    fill: dark ? 'rgba(56, 189, 248, 0.55)' : 'rgba(36, 129, 204, 0.75)',
+    border: dark ? '#38bdf8' : '#2481cc',
+    text: dark ? '#d4d4d8' : '#334155',
+    grid: dark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(15, 23, 42, 0.08)'
+  };
+}
+
+function renderSalaryChart() {
+  if (!salaryData || !window.Chart) return;
+  const rows = salaryData.items;
+  $('analytics-empty').hidden = rows.length > 0;
+  $('analytics-chart-wrap').hidden = rows.length === 0;
+  if (!rows.length) return;
+
+  const palette = chartPalette();
+  const config = {
+    type: 'bar',
+    data: {
+      labels: rows.map((row) => row.label),
+      datasets: [{
+        label: 'Средняя зарплата, ₽',
+        data: rows.map((row) => row.average),
+        backgroundColor: palette.fill,
+        borderColor: palette.border,
+        borderWidth: 1.5,
+        borderRadius: 8,
+        maxBarThickness: 40
+      }]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      animation: { duration: 400 },
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          callbacks: {
+            label: (ctx) => ' ' + Number(ctx.parsed.y).toLocaleString('ru-RU') + ' ₽ · ' + rows[ctx.dataIndex].count + ' вак.'
+          }
+        }
+      },
+      scales: {
+        x: { ticks: { color: palette.text, maxRotation: 45, minRotation: 0, autoSkip: false, font: { size: 11 } }, grid: { display: false } },
+        y: { beginAtZero: true, ticks: { color: palette.text, callback: (v) => (v / 1000) + ' тыс' }, grid: { color: palette.grid } }
+      }
+    }
+  };
+  if (salaryChart) salaryChart.destroy();
+  salaryChart = new window.Chart($('salary-chart'), config);
+}
+
+async function showAnalytics() {
+  showState('analytics');
+  $('analytics-error').hidden = true;
+  try {
+    salaryData = await call('/api/analytics/salaries');
+    renderSalaryChart();
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 403) {
+      premium = false;
+      tab = 'feed';
+      syncTabs();
+      loadList();
+      openPremiumModal();
+      return;
+    }
+    $('analytics-error').textContent = errorText(error);
+    $('analytics-error').hidden = false;
+  }
+}
+
+function onSummaryClick(item, card) {
+  if (!premium) {
+    openPremiumModal();
+    return;
+  }
+  haptic();
+  const box = card.querySelector('[data-summary-text]');
+  box.textContent = 'Читаем вакансию…';
+  box.className = 'rounded-2xl bg-slate-50 p-4 text-sm leading-relaxed text-slate-600 dark:bg-white/5 dark:text-zinc-300';
+  box.hidden = false;
+  call('/api/vacancy_summary', { vacancy_id: item.key })
+    .then((data) => {
+      box.textContent = data.summary || '';
+    })
+    .catch((error) => {
+      box.textContent = errorText(error);
+      box.className = 'rounded-2xl bg-rose-50 p-4 text-sm leading-relaxed text-rose-600 dark:bg-rose-500/10 dark:text-rose-400';
+    });
+}
+
+function onLetterClick(item) {
+  if (!premium) {
+    openPremiumModal();
+    return;
+  }
+  openLetterModal(item);
+}
+
+async function openLetterModal(item) {
+  haptic();
+  $('letter-title').textContent = item.title;
+  $('letter-text').hidden = true;
+  $('letter-error').hidden = true;
+  $('letter-copy').hidden = true;
+  $('letter-open').hidden = true;
+  $('letter-loading').hidden = false;
+  $('letter-modal').hidden = false;
+  $('letter-close').focus();
+  try {
+    const data = await call('/api/generate_cover_letter', { vacancy_id: item.key });
+    $('letter-text').textContent = data.letter;
+    $('letter-text').hidden = false;
+    $('letter-copy').hidden = false;
+    if (isHttps(item.url)) {
+      $('letter-open').href = item.url;
+      $('letter-open').hidden = false;
+    }
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 403) {
+      closeLetterModal();
+      openPremiumModal();
+      return;
+    }
+    $('letter-error').textContent = errorText(error);
+    $('letter-error').hidden = false;
+  } finally {
+    $('letter-loading').hidden = true;
+  }
+}
+
+function closeLetterModal() {
+  $('letter-modal').hidden = true;
+}
+
+async function copyLetter() {
+  const text = $('letter-text').textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast('Письмо скопировано');
+  } catch (error) {
+    showToast('Не удалось скопировать. Выдели текст вручную.');
+  }
+}
+
+function switchTab(name) {
+  if (name === 'analytics' && !premium) {
+    openPremiumModal();
+    return;
+  }
+  if (name === tab) return;
+  haptic();
+  tab = name;
+  syncTabs();
+  if (name === 'profile') {
+    showProfile();
+    return;
+  }
+  if (name === 'analytics') {
+    showAnalytics();
+    return;
+  }
+  loadList();
+}
+
+function resetFilters(opts) {
+  filters.spheres.clear();
+  filters.remote = null;
+  filters.minSalary = null;
+  if (options) syncFilterBar();
+  if (!(opts && opts.silent)) loadList();
+}
+
+async function loadList() {
+  const favoritesTab = tab === 'favorites';
+  const seq = ++requestSeq;
+  $('feed-list').setAttribute('aria-busy', 'true');
+  try {
+    const data = await call(favoritesTab ? '/api/favorites' : feedPath());
+    if (seq !== requestSeq) return;
+    if (!favoritesTab && !options) {
+      options = data.options || {};
+      buildFilterBar();
+      syncTabs();
+    }
+    if (!favoritesTab) {
+      renderPremium(data.premium);
+    }
+    renderList(data.items, favoritesTab);
+  } catch (error) {
+    if (seq !== requestSeq) return;
+    showError(errorText(error));
+  } finally {
+    if (seq === requestSeq) $('feed-list').removeAttribute('aria-busy');
+  }
+}
+
+// Онбординг. Сферы и стоп-группы приходят с сервера (/api/auth → options);
+// здесь только то, какие из них показывать в шторке и с какой иконкой.
+const OB_SPHERES = [
+  { key: 'it', label: '💻 IT' },
+  { key: 'banking', label: '💼 Банки' },
+  { key: 'sales', label: '🛍️ Продажи' },
+  { key: 'blue_collar', label: '🛠️ Рабочие' }
+];
+const OB_LOCATIONS = [
+  { key: 'omsk', label: '🏢 Только Омск' },
+  { key: 'remote', label: '🏠 Удалёнка' },
+  { key: 'all', label: '🌐 Омск и удалёнка' }
+];
+const OB_SALARIES = [30000, 50000, 80000];
+const OB_FLAGS = [
+  { key: 'construction', label: '🏗️ Стройка' },
+  { key: 'cold', label: '📞 Холодные звонки' },
+  { key: 'debt', label: '💸 Взыскание долгов' }
+];
+const OB_STEPS = 6;
+const OB_FINISH_MS = 1600;
+const OB_FADE_MS = 380;
+const ob = { step: 0, location: 'all', spheres: new Set(), salary: OB_SALARIES[0], flags: new Set(), busy: false };
+
+function locationKeyOf(saved) {
+  if (saved.remote && saved.city) return 'all';
+  return saved.remote ? 'remote' : 'omsk';
+}
+
+function firstName() {
+  const app = webApp();
+  const user = app && app.initDataUnsafe ? app.initDataUnsafe.user : null;
+  return user && user.first_name ? user.first_name : '';
+}
+
+function knownKeys(list) {
+  return new Set(((onboardingOptions && onboardingOptions[list]) || []).map((item) => item.key));
+}
+
+function setObOption(button, on) {
+  button.classList.toggle('is-on', on);
+  const attr = button.getAttribute('role') === 'radio' ? 'aria-checked' : 'aria-pressed';
+  button.setAttribute(attr, String(on));
+}
+
+function obOption(label, index, role, onClick) {
+  const button = $('ob-option-template').content.firstElementChild.cloneNode(true);
+  button.querySelector('[data-label]').textContent = label;
+  button.style.setProperty('--i', String(index));
+  if (role) button.setAttribute('role', role);
+  button.addEventListener('click', () => {
+    haptic();
+    onClick(button);
+  });
+  return button;
+}
+
+function toggleSetOption(set, key) {
+  return (button) => {
+    if (!set.delete(key)) set.add(key);
+    setObOption(button, set.has(key));
+  };
+}
+
+function renderObOptions() {
+  const locationButtons = OB_LOCATIONS.map((item, i) => {
+    const button = obOption(item.label, i, 'radio', () => {
+      ob.location = item.key;
+      locationButtons.forEach((other, j) => setObOption(other, OB_LOCATIONS[j].key === item.key));
+    });
+    setObOption(button, item.key === ob.location);
+    return button;
+  });
+  $('ob-location').replaceChildren(...locationButtons);
+
+  const spheres = knownKeys('spheres');
+  $('ob-spheres').replaceChildren(...OB_SPHERES.filter((item) => spheres.has(item.key)).map((item, i) => {
+    const button = obOption(item.label, i, null, toggleSetOption(ob.spheres, item.key));
+    setObOption(button, ob.spheres.has(item.key));
+    return button;
+  }));
+
+  const salaryButtons = OB_SALARIES.map((value, i) => {
+    const button = obOption(`от ${value.toLocaleString('ru-RU')} ₽`, i, 'radio', () => {
+      ob.salary = value;
+      salaryButtons.forEach((other, j) => setObOption(other, OB_SALARIES[j] === value));
+    });
+    setObOption(button, value === ob.salary);
+    return button;
+  });
+  $('ob-salary').replaceChildren(...salaryButtons);
+
+  const groups = knownKeys('stop_groups');
+  $('ob-flags').replaceChildren(...OB_FLAGS.filter((item) => groups.has(item.key)).map((item, i) => {
+    const button = obOption(item.label, i, null, toggleSetOption(ob.flags, item.key));
+    setObOption(button, ob.flags.has(item.key));
+    return button;
+  }));
+}
+
+function goToStep(step) {
+  ob.step = step;
+  document.querySelectorAll('#onboarding [data-step]').forEach((section) => {
+    const index = Number(section.dataset.step);
+    section.classList.toggle('is-active', index === step);
+    section.classList.toggle('is-past', index < step);
+    section.inert = index !== step;
+  });
+  document.querySelectorAll('#onboarding [data-dot]').forEach((dot, i) => {
+    dot.classList.toggle('is-done', i <= step);
+  });
+  const back = $('ob-back');
+  const canGoBack = step > 0 && step < OB_STEPS - 1;
+  back.style.opacity = canGoBack ? '1' : '0';
+  back.disabled = !canGoBack;
+}
+
+function openOnboarding() {
+  const saved = profile && profile.registered ? profile : null;
+  ob.location = saved ? locationKeyOf(saved) : 'all';
+  ob.spheres = new Set(saved ? saved.job_types : []);
+  ob.flags = new Set(saved ? saved.stop_groups || [] : []);
+  ob.salary = saved && OB_SALARIES.includes(saved.min_salary) ? saved.min_salary : OB_SALARIES[0];
+  ob.busy = false;
+  $('ob-save').disabled = false;
+  $('ob-error').hidden = true;
+  const name = firstName();
+  $('ob-hello').textContent = name ? `Привет, ${name}!` : 'Привет!';
+  renderObOptions();
+
+  const overlay = $('onboarding');
+  overlay.hidden = false;
+  goToStep(0);
+  document.body.style.overflow = 'hidden';
+  // Два кадра: браузер должен отрисовать стартовое состояние, иначе transition не сработает.
+  requestAnimationFrame(() => requestAnimationFrame(() => overlay.classList.add('is-visible')));
+}
+
+function closeOnboarding() {
+  const overlay = $('onboarding');
+  overlay.classList.remove('is-visible');
+  document.body.style.overflow = '';
+  setTimeout(() => {
+    overlay.hidden = true;
+  }, OB_FADE_MS);
+}
+
+async function saveOnboarding() {
+  if (ob.busy) return;
+  ob.busy = true;
+  $('ob-save').disabled = true;
+  $('ob-error').hidden = true;
+  haptic();
+  try {
+    const data = await call('/api/settings', {
+      location: ob.location,
+      spheres: [...ob.spheres],
+      min_salary: ob.salary,
+      stop_groups: [...ob.flags]
+    });
+    profile = data.profile;
+    renderPremium(profile.is_premium);
+  } catch (error) {
+    $('ob-error').textContent = errorText(error);
+    $('ob-error').hidden = false;
+    $('ob-save').disabled = false;
+    ob.busy = false;
+    return;
+  }
+  const app = webApp();
+  if (app && app.HapticFeedback) app.HapticFeedback.notificationOccurred('success');
+  goToStep(OB_STEPS - 1);
+  resetFilters({ silent: true });
+  tab = 'feed';
+  syncTabs();
+  const pause = new Promise((resolve) => setTimeout(resolve, OB_FINISH_MS));
+  await Promise.all([loadList(), pause]);
+  closeOnboarding();
+}
+
+function renderSettingsSummary() {
+  if (!profile || !profile.registered) {
+    $('settings-summary').textContent = 'Настройки еще не заданы.';
+    return;
+  }
+  const labelOf = (list, key) => {
+    const found = ((onboardingOptions && onboardingOptions[list]) || []).find((item) => item.key === key);
+    return found ? found.label : key;
+  };
+  const spheres = profile.job_types.map((key) => labelOf('spheres', key)).join(', ') || 'все';
+  const flags = (profile.stop_groups || []).map((key) => labelOf('stop_groups', key)).join(', ') || 'ничего';
+  const salary = Number(profile.min_salary).toLocaleString('ru-RU');
+  $('settings-summary').textContent = `Сферы: ${spheres}. Зарплата от ${salary} ₽. Скрываю: ${flags}.`;
+}
+
+function wantsOnboarding() {
+  return new URLSearchParams(window.location.search).get('onboarding') === '1';
+}
+
+async function start() {
+  showState('loading');
+  const app = webApp();
+  initData = app && app.initData ? app.initData : '';
+  if (!initData) {
+    showState('no-bot');
+    return;
+  }
+  try {
+    const auth = await call('/api/auth', { initData });
+    profile = auth.profile || null;
+    onboardingOptions = auth.options || null;
+    renderPremium(profile && profile.is_premium);
+  } catch (error) {
+    showError(errorText(error));
+    return;
+  }
+  const forced = wantsOnboarding() && !onboardingShown;
+  if (!profile || !profile.registered || forced) {
+    onboardingShown = true;
+    openOnboarding();
+    return;
+  }
+  await loadList();
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  const app = webApp();
   if (app) {
     app.ready();
     app.expand();
-  } else {
-    showNotice('Это страница бота: открой её через кнопку в чате, иначе настройки не сохранятся.');
+    if (typeof app.onEvent === 'function') app.onEvent('themeChanged', onSystemThemeChange);
   }
-  try {
-    meta = await loadMeta();
-  } catch (error) {
-    showNotice('Не удалось загрузить справочники: ' + error.message);
-    return;
+  $('refresh').addEventListener('click', start);
+  $('retry').addEventListener('click', start);
+  document.querySelectorAll('#onboarding [data-next]').forEach((button) => {
+    button.addEventListener('click', () => {
+      haptic();
+      goToStep(ob.step + 1);
+    });
+  });
+  $('ob-back').addEventListener('click', () => {
+    if (ob.step > 0) goToStep(ob.step - 1);
+  });
+  $('ob-save').addEventListener('click', saveOnboarding);
+  $('edit-settings').addEventListener('click', () => {
+    haptic();
+    openOnboarding();
+  });
+  $('open-bot').addEventListener('click', openBot);
+  $('reset-filters').addEventListener('click', () => resetFilters());
+  document.querySelectorAll('[data-tab]').forEach((button) => {
+    button.addEventListener('click', () => switchTab(button.dataset.tab));
+  });
+  document.querySelectorAll('[data-goto-profile]').forEach((button) => {
+    button.addEventListener('click', () => switchTab('profile'));
+  });
+  $('premium-buy').addEventListener('click', () => showToast(PAYMENT_SOON));
+  $('referral-share').addEventListener('click', shareReferral);
+  document.querySelectorAll('.theme-option').forEach((button) => {
+    button.addEventListener('click', () => setTheme(button.dataset.theme));
+  });
+  $('modal-close').addEventListener('click', closePremiumModal);
+  $('letter-close').addEventListener('click', closeLetterModal);
+  $('letter-copy').addEventListener('click', copyLetter);
+  $('letter-modal').addEventListener('click', (event) => {
+    if (event.target === event.currentTarget) closeLetterModal();
+  });
+  $('modal-go-profile').addEventListener('click', () => {
+    closePremiumModal();
+    switchTab('profile');
+  });
+  $('premium-modal').addEventListener('click', (event) => {
+    if (event.target === event.currentTarget) closePremiumModal();
+  });
+  if (typeof window.matchMedia === 'function') {
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', onSystemThemeChange);
   }
-  state.minSalary = meta.salary.default;
-  document.getElementById('greeting').textContent = greeting(app);
-  document.getElementById('salary').addEventListener('input', (event) => {
-    state.minSalary = Number(event.target.value);
-    updateGauge();
-    renderStats();
-    renderPresetHighlight();
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    if (!$('premium-modal').hidden) closePremiumModal();
+    if (!$('letter-modal').hidden) closeLetterModal();
   });
-  render();
-  setupSaveButton(app);
-}
-
-function renderPresetHighlight() {
-  document.querySelectorAll('.preset').forEach((el, index) => {
-    const active = meta.salary.choices[index] === state.minSalary;
-    el.classList.toggle('preset--checked', active);
-    el.setAttribute('aria-pressed', String(active));
-  });
-}
-
-document.addEventListener('DOMContentLoaded', boot);
+  start();
+});
